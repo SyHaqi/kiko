@@ -63,6 +63,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -160,13 +162,10 @@ import com.kiko.tracker.viewmodel.LibraryViewModel
     val lastUpdated = remember(vm.history, items) {
         vm.history.take(5).map { entry -> entry to historyCoverColor(entry, items) }
     }
-    // Top 10 genres, MAL-wide (not a per-user library tally) — fetched
-    // once via vm.loadHomeTopGenres(), then each genre's top-by-members
-    // cover is loaded together as a batch so covers can be de-duplicated
-    // across the row (see loadHomeTopGenreItems).
+    // Trending genres/themes (top 10 + 5), refreshed once per calendar week — vm.loadHomeTopGenres() shows the
+    // last snapshot straight away and fetches the new week's in the background; covers rotate daily.
     LaunchedEffect(Unit) { vm.loadHomeTopGenres(context) }
     val topGenres = vm.homeTopGenres
-    LaunchedEffect(topGenres) { if (topGenres.isNotEmpty()) vm.loadHomeTopGenreItems(context, topGenres) }
     val today = java.time.LocalDate.now().dayOfWeek
     // Airing-next row pool —
     // re-filtering, re-parsing dates on,
@@ -299,15 +298,14 @@ import com.kiko.tracker.viewmodel.LibraryViewModel
                             KikoSectionLoading()
                         }
                     }
-                    // Top 10 genres + top 5 themes MAL-wide, rank-badged cards
-                    // in a Material3 multi-browse carousel (large item + a
-                    // peek of the next one, per
-                    // developer.android.com/.../components/carousel) instead
-                    // of a plain LazyRow — same tap-through to Discover
-                    // pre-filtered by that genre/theme.
+                    // Trending genres + themes: ranked by what is trending among the anime airing this week, each
+                    // card showing how many titles of it are airing now. Rotating covers come from
+                    // vm.homeGenreCovers (one per card per day). Same Material3 multi-browse carousel and same
+                    // tap-through to Discover pre-filtered by that genre/theme.
                     key("topGenres") {
                         if (topGenres.isNotEmpty()) {
-                            SectionTitle("Top Genres", "Discover", onDiscover)
+                            SectionTitle("Trending Genres", "Discover", onDiscover)
+                            val genreCovers = vm.homeGenreCovers(java.time.LocalDate.now().toEpochDay())
                             // itemCount is read lazily by the state on each
                             // layout pass, so this stays correct if topGenres
                             // grows/shrinks after the carousel is first shown.
@@ -323,7 +321,7 @@ import com.kiko.tracker.viewmodel.LibraryViewModel
                                 modifier = Modifier.fillMaxWidth().height(190.dp),
                             ) { index ->
                                 val genre = topGenres[index]
-                                GenreCard(index + 1, genre, vm.getCachedGenreTopItem(genre)) { onOpenGenre(genre, genre in vm.homeTopThemes) }
+                                GenreCard(index < 3, genre, genreCovers[genre], vm.homeGenreAiringCount(genre)) { onOpenGenre(genre, genre in vm.homeTopThemes) }
                             }
                         }
                     }
@@ -378,8 +376,9 @@ private fun homeImageRequest(context: android.content.Context, data: Any?, size:
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     val size = remember(density.density) { with(density) { Size(300.dp.roundToPx(), 400.dp.roundToPx()) } }
+    val covers = vm.homeGenreCovers(java.time.LocalDate.now().toEpochDay())
     genres.forEach { genre ->
-        val cover = vm.getCachedGenreTopItem(genre)?.cover
+        val cover = covers[genre]
         LaunchedEffect(cover, size) {
             if (!cover.isNullOrBlank()) {
                 coil.Coil.imageLoader(context).enqueue(
@@ -411,7 +410,7 @@ private fun homeImageRequest(context: android.content.Context, data: Any?, size:
         )
     }
 }
-// Rank-badged genre card for the Home "Top Genres" carousel — full-bleed
+// Genre card for the Home "Trending Genres" carousel — full-bleed
 // cover with the icon + genre name overlaid at the bottom instead of
 // living below the art, on a scrim so the label stays legible over any
 // cover. `maskClip` (rather than a plain .clip()) is what gives the card
@@ -419,22 +418,22 @@ private fun homeImageRequest(context: android.content.Context, data: Any?, size:
 // to the item's live mask size each frame, not just its final size, so it
 // only compiles as a CarouselItemScope extension (this card is only ever
 // built inside HorizontalMultiBrowseCarousel's content lambda above).
-// Cover is requested at Size.ORIGINAL/high filter quality (same recipe as
-// the other full-bleed art on Home/Detail/FeaturedArticles) since the
-// card is noticeably larger here than the old below-label tile was.
-// The cover shows the top-by-members MAL result for that genre (batch
-// fetched/cached via vm.loadHomeTopGenreItems/getCachedGenreTopItem in
-// HomeScreen), falling back to a plain genre icon tile while it loads or
-// if nothing came back. Rank badge sits over the cover, top-end.
-@Composable fun CarouselItemScope.GenreCard(rank: Int, genre: String, topItem: MediaItem?, onClick: () -> Unit) {
+// Cover is requested at a bounded size (see coverRequest) since the card
+// is noticeably larger here than the old below-label tile was.
+// The cover is one of the genre's most trending airing titles, rotated once a day
+// (LibraryViewModel.homeGenreCovers), falling back to a plain genre icon tile while
+// it loads or if nothing came back. A pill over the cover, top-end, says how many
+// titles of this genre are airing right now; the three most trending genres get the
+// highlighted pill.
+@Composable fun CarouselItemScope.GenreCard(hot: Boolean, genre: String, cover: String?, airingCount: Int, onClick: () -> Unit) {
     val c = LocalKikoColors.current
     val context = LocalContext.current
-    val hasCover = topItem?.cover?.isNotBlank() == true
+    val hasCover = !cover.isNullOrBlank()
     // The largest the focused card gets is well under 300dp wide x 190dp tall; decode to that (in px)
     // rather than the cover's full resolution, which was costly to decode as each card scrolled in.
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val coverRequest = remember(topItem?.cover, density.density) {
-        if (!hasCover) null else ImageRequest.Builder(context).data(topItem!!.cover)
+    val coverRequest = remember(cover, density.density) {
+        if (!hasCover) null else ImageRequest.Builder(context).data(cover)
             .size(with(density) { Size(300.dp.roundToPx(), 400.dp.roundToPx()) })
             .allowHardware(true).crossfade(false).build()
     }
@@ -468,35 +467,30 @@ private fun homeImageRequest(context: android.content.Context, data: Any?, size:
                 .align(Alignment.BottomStart)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .75f)))),
         )
-        Box(
-            Modifier
-                .padding(8.dp)
-                .align(Alignment.TopEnd)
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(if (rank == 1) c.primaryContainer else Color.Black.copy(alpha = .45f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            // Plain Text() here left the digit visibly off-center inside
-            // the circle — default font padding pads its layout box
-            // asymmetrically (extra space below the glyph for
-            // descenders), which throws off Box's center alignment even
-            // though the Box itself is centering correctly. Trimming
-            // that padding and pinning lineHeight to fontSize (both
-            // below) is the standard fix for a single glyph in a small
-            // badge like this.
-            Text(
-                rank.toString(),
-                color = if (rank == 1) c.onPrimaryContainer else Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 10.sp,
-                textAlign = TextAlign.Center,
-                style = TextStyle(
-                    lineHeight = 10.sp,
-                    lineHeightStyle = LineHeightStyle(alignment = LineHeightStyle.Alignment.Center, trim = LineHeightStyle.Trim.Both),
-                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                ),
-            )
+        // Compact "clapperboard + count" pill, top-end: the number of titles of this genre airing right now. The
+        // hottest genres get the highlighted color.
+        if (airingCount > 0) {
+            Row(
+                Modifier
+                    .padding(8.dp)
+                    .align(Alignment.TopEnd)
+                    .clip(CircleShape)
+                    .background(if (hot) c.primaryContainer else Color.Black.copy(alpha = .45f))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                    .semantics(mergeDescendants = true) { contentDescription = "$airingCount airing now" },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.Rounded.Movie, null, tint = if (hot) c.onPrimaryContainer else Color.White, modifier = Modifier.size(11.dp))
+                Text(
+                    airingCount.toString(),
+                    color = if (hot) c.onPrimaryContainer else Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
         // Icon above the genre name, overlaid bottom-start on the scrim above.
         Column(Modifier.align(Alignment.BottomStart).padding(12.dp), horizontalAlignment = Alignment.Start) {

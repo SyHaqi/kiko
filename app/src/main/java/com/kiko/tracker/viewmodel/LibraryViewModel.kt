@@ -59,6 +59,9 @@ import com.kiko.tracker.data.api.MalSessionExpired
 import com.kiko.tracker.data.api.MalUserApi
 import com.kiko.tracker.data.api.FavoriteApi
 import com.kiko.tracker.data.api.FavoriteKind
+import com.kiko.tracker.data.api.GenreTrend
+import com.kiko.tracker.data.api.GenreTrendSnapshot
+import com.kiko.tracker.data.api.HomeGenreTrends
 import com.kiko.tracker.data.api.FavoriteToggleFailed
 import com.kiko.tracker.data.api.NewsSnapshot
 import com.kiko.tracker.data.api.RecommendedEntry
@@ -476,100 +479,39 @@ class LibraryViewModel : ViewModel() {
             onLoaded(covers)
         }
     }
-    // Home's "Top Genres" row — MAL's own top 10 "Genres" facet names
-    // globally (by the site-wide anime count on each tag, scraped via
-    // MalGenreLookup.topGenreNames), not a per-user library tally, with
-    // the top 5 "Themes" facet names (MalGenreLookup.topThemeNames)
-    // appended after them — homeTopGenres ends up 15 entries long, and
-    // homeTopThemes records which of those are themes (vs. genres) so
-    // downstream lookups (loadHomeTopGenreItems, Discover navigation)
-    // know which facet to resolve each name against. Cached to disk for
-    // a month (genre/theme popularity ordering barely moves week to
-    // week, and this scrape plus the per-entry searches below are the
-    // heaviest thing Home loads) — only re-fetched once the cache is
-    // missing or older than homeTopGenresMaxAgeMs.
-    private val homeTopGenresMaxAgeMs = 30L * 24 * 60 * 60 * 1000
+    // Home's "Trending Genres" row: the genres (and a few themes) with the most going on among the anime airing
+    // right now, ranked by AniList's trending order (see HomeGenreTrends). Each card carries how many titles of
+    // it are airing and a few cover candidates; the cover shown rotates once a day (homeGenreCovers). Refreshed
+    // once per calendar week: the last snapshot is kept on disk and shown right away, even a stale one, while a
+    // new week's is fetched in the background; a failed fetch just keeps what was there.
     var homeTopGenres by mutableStateOf<List<String>>(emptyList()); private set
     var homeTopThemes by mutableStateOf<Set<String>>(emptySet()); private set
+    private var homeGenreTrends by mutableStateOf<List<GenreTrend>>(emptyList())
+    private var homeGenreTrendsKey: String? = null
     private var homeTopGenresLoading = false
+    fun homeGenreAiringCount(name: String): Int = homeGenreTrends.firstOrNull { it.name == name }?.airingCount ?: 0
+    fun homeGenreCovers(epochDay: Long): Map<String, String> = HomeGenreTrends.pickCovers(homeGenreTrends, epochDay)
+    private fun applyHomeGenreSnapshot(s: GenreTrendSnapshot) {
+        homeGenreTrendsKey = s.weekKey
+        homeGenreTrends = s.entries
+        homeTopThemes = s.entries.filter { it.isTheme }.map { it.name }.toSet()
+        homeTopGenres = s.entries.map { it.name }
+    }
     fun loadHomeTopGenres(context: Context) {
-        if (homeTopGenres.isNotEmpty() || homeTopGenresLoading) return
+        if (homeTopGenresLoading) return
         val prefs = settingsPrefs(context)
-        val cachedAt = prefs.getLong("home_top_genres_cached_at", 0L)
-        val cachedGenres = prefs.getString("home_top_genres", null)?.split("\u0001")?.filter { it.isNotBlank() }.orEmpty()
-        // Distinguish "no themes key written yet" (an older cache, from
-        // before themes existed, that must be treated as stale so themes
-        // get fetched) from "themes key written but genuinely empty" (a
-        // fresh fetch that happened to find zero themes) — the raw string
-        // presence check (not cachedThemes.isNotEmpty()) is what tells
-        // those two apart.
-        val hasThemesCache = prefs.contains("home_top_themes")
-        val cachedThemes = prefs.getString("home_top_themes", null)?.split("\u0001")?.filter { it.isNotBlank() }.orEmpty()
-        if (cachedGenres.isNotEmpty() && hasThemesCache && System.currentTimeMillis() - cachedAt < homeTopGenresMaxAgeMs) {
-            homeTopGenres = cachedGenres + cachedThemes
-            homeTopThemes = cachedThemes.toSet()
-            // Restore each genre/theme's cached cover too, so a cache hit
-            // here skips the per-entry MAL searches below entirely, not
-            // just the facet scrape.
-            homeTopGenres.forEach { name ->
-                val cover = prefs.getString("home_top_genre_cover_${name.lowercase()}", null)
-                if (!cover.isNullOrBlank()) genreTopItemCache[name] = MediaItem(title = "", type = MediaType.Anime, status = WatchStatus.Plan, cover = cover)
-            }
-            return
+        if (homeTopGenres.isEmpty()) {
+            prefs.getString("home_genre_trends", null)?.let { HomeGenreTrends.decode(it) }?.let { applyHomeGenreSnapshot(it) }
         }
+        val wanted = HomeGenreTrends.weekKey(nsfwEnabled)
+        if (homeGenreTrendsKey == wanted) return
         homeTopGenresLoading = true
         viewModelScope.launch {
-            val lookup = MalGenreLookup()
-            val genres = runCatching { lookup.topGenreNames("anime", 10) }.getOrDefault(emptyList())
-            val themes = runCatching { lookup.topThemeNames("anime", 5) }.getOrDefault(emptyList())
-            homeTopGenres = genres + themes
-            homeTopThemes = themes.toSet()
+            val fresh = runCatching { HomeGenreTrends.fetch(context, nsfwEnabled) }.getOrNull()
             homeTopGenresLoading = false
-            if (genres.isNotEmpty() || themes.isNotEmpty()) {
-                prefs.edit()
-                    .putString("home_top_genres", genres.joinToString("\u0001"))
-                    .putString("home_top_themes", themes.joinToString("\u0001"))
-                    .putLong("home_top_genres_cached_at", System.currentTimeMillis())
-                    .apply()
-            }
-        }
-    }
-    // Top-by-members anime per genre/theme for Home's "Top Genres" cards,
-    // keyed by name — same guard-against-duplicate-fetch shape as
-    // stackCoverCache above. Loaded together as one batch (not
-    // independently per card) so covers can be de-duplicated across the
-    // whole row: MAL's #1-by-members result for two different
-    // genres/themes is often the very same blockbuster (e.g. Shingeki no
-    // Kyojin tops both Action and Drama), and a cover repeated across
-    // "different" cards would look broken. Falls through each result page
-    // (not just its #1) until it finds a cover no earlier entry in this
-    // batch has already claimed. Each cover is also cached to disk (see
-    // loadHomeTopGenres above) alongside the genre/theme-name lists.
-    private val genreTopItemCache = mutableStateMapOf<String, MediaItem?>()
-    private val genreTopItemInFlight = mutableSetOf<String>()
-    fun getCachedGenreTopItem(genre: String): MediaItem? = genreTopItemCache[genre]
-    fun loadHomeTopGenreItems(context: Context, genres: List<String>) {
-        val pending = genres.filter { it !in genreTopItemCache && it !in genreTopItemInFlight }
-        if (pending.isEmpty()) return
-        genreTopItemInFlight += pending
-        viewModelScope.launch {
-            val prefs = settingsPrefs(context)
-            val usedCovers = genreTopItemCache.values.mapNotNull { it?.cover }.filterTo(mutableSetOf()) { it.isNotBlank() }
-            for (genre in pending) {
-                val isTheme = genre in homeTopThemes
-                val item = runCatching {
-                    val ids = if (isTheme) MalGenreLookup().resolveGenreIds("anime", emptySet(), themes = setOf(genre)) else MalGenreLookup().resolveGenreIds("anime", setOf(genre))
-                    if (ids.isEmpty()) null else {
-                        val results = MalGenreApi().search("anime", ids, type = null, status = null, page = 1, includeAdult = nsfwEnabled, sort = DiscoverSort.Members).items
-                        results.firstOrNull { it.cover.isNotBlank() && it.cover !in usedCovers } ?: results.firstOrNull()
-                    }
-                }.getOrNull()
-                if (item?.cover?.isNotBlank() == true) {
-                    usedCovers += item.cover
-                    prefs.edit().putString("home_top_genre_cover_${genre.lowercase()}", item.cover).apply()
-                }
-                genreTopItemCache[genre] = item
-                genreTopItemInFlight -= genre
+            if (fresh != null) {
+                applyHomeGenreSnapshot(fresh)
+                prefs.edit().putString("home_genre_trends", HomeGenreTrends.encode(fresh)).apply()
             }
         }
     }

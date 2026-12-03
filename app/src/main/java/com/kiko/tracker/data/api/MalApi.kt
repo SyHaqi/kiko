@@ -112,6 +112,8 @@ data class RecommendedEntry(val malId: Int, val title: String, val cover: String
 // One season chart page
 data class SeasonalPage(val items: List<MediaItem>, val hasMore: Boolean)
 data class SearchPage(val items: List<MediaItem>, val hasMore: Boolean)
+// One currently airing anime, reduced to what Home's trending genres need (see HomeGenreTrends).
+data class AiringGenreRow(val id: Int, val title: String, val cover: String, val members: Int, val genres: List<String>, val themes: List<String>, val adult: Boolean)
 
 // Forum subboard entry
 data class ForumSubboard(val id: Int, val title: String)
@@ -350,6 +352,37 @@ class MalApi(private val context: Context) {
         val body = authorized { get("$API/anime/ranking?ranking_type=upcoming&limit=$limit&nsfw=true&fields=${browseFields("anime")}") }
         val arr = JSONObject(body).optJSONArray("data") ?: return@withContext emptyList()
         (0 until arr.length()).map { parseEntry("anime", arr.getJSONObject(it)) }
+    }
+
+    // Every anime airing right now, with just the fields Home's trending genres need. Two light requests:
+    // MAL's Top Airing ranking (catches long runners that started in an older season) and the current
+    // season chart (catches brand-new shows that have no score yet and so are missing from the ranking),
+    // merged by id and filtered to "currently_airing". Throws only when both requests fail.
+    suspend fun airingGenreRows(): List<AiringGenreRow> = withContext(Dispatchers.IO) {
+        val fields = "genres,explicit_genres,themes,main_picture,num_list_users,status"
+        val (year, season) = currentSeason()
+        val ranking = runCatching { authorized { get("$API/anime/ranking?ranking_type=airing&limit=500&nsfw=true&fields=$fields") } }
+        val chart = runCatching { authorized { get("$API/anime/season/$year/$season?limit=500&sort=anime_num_list_users&nsfw=true&fields=$fields") } }
+        if (ranking.isFailure && chart.isFailure) throw (ranking.exceptionOrNull() ?: java.io.IOException("MAL airing request failed"))
+        val byId = LinkedHashMap<Int, AiringGenreRow>()
+        for (body in listOfNotNull(ranking.getOrNull(), chart.getOrNull())) {
+            val arr = JSONObject(body).optJSONArray("data") ?: continue
+            for (i in 0 until arr.length()) {
+                val n = arr.getJSONObject(i).optJSONObject("node") ?: continue
+                val id = n.optInt("id", -1).takeIf { it > 0 } ?: continue
+                if (id in byId || n.optString("status") != "currently_airing") continue
+                fun names(field: String) = n.optJSONArray(field)?.let { a -> (0 until a.length()).map { a.getJSONObject(it).optString("name") }.filter { it.isNotBlank() } } ?: emptyList()
+                val explicit = names("explicit_genres")
+                val pic = n.optJSONObject("main_picture")
+                val cover = pic?.optString("large")?.takeIf { it.isNotBlank() } ?: pic?.optString("medium").orEmpty()
+                byId[id] = AiringGenreRow(
+                    id = id, title = n.optString("title"), cover = cover, members = n.optInt("num_list_users"),
+                    genres = names("genres"), themes = names("themes"),
+                    adult = explicit.any { it.equals("Hentai", true) || it.equals("Erotica", true) },
+                )
+            }
+        }
+        byId.values.toList()
     }
 
     // Anime or manga ranking

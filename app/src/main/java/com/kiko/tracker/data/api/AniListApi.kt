@@ -39,6 +39,16 @@ query (${'$'}ids: [Int]) {
 }
 """
 
+private const val TRENDING_QUERY = """
+query {
+  Page(page: 1, perPage: 50) {
+    media(type: ANIME, status: RELEASING, sort: TRENDING_DESC, isAdult: false) {
+      idMal
+    }
+  }
+}
+"""
+
 class AniListApi {
     private val client = NetworkClient.shared
 
@@ -93,5 +103,22 @@ class AniListApi {
             }
         }
         result
+    }
+
+    // MAL ids of the currently airing anime AniList ranks highest by its TRENDING score (its rolling
+    // measure of recent activity), most trending first. Titles without a MAL id are skipped. THROWS on
+    // any failure so the caller can fall back to a non-trending ranking.
+    suspend fun trendingMalIds(): List<Int> = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("query", TRENDING_QUERY)
+        val body = payload.toString().toRequestBody("application/json".toMediaType())
+        val request = Request.Builder().url(ANILIST).post(body).build()
+        val text = client.newCall(request).execute().use { resp ->
+            val t = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw IOException("AniList request failed (${resp.code}): ${t.take(300)}")
+            t
+        }
+        val media = JSONObject(text).optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
+            ?: throw IOException("AniList returned no data: ${text.take(300)}")
+        (0 until media.length()).mapNotNull { media.getJSONObject(it).optInt("idMal", -1).takeIf { id -> id > 0 } }.distinct()
     }
 }
