@@ -255,7 +255,8 @@ private var detailStatusBarOwners = 0
     var backfilledRelated by remember(item.id) { mutableStateOf(cachedSnapshot?.related) }
     var relatedDone by remember(item.id) { mutableStateOf(item.related.isNotEmpty() || cachedSnapshot?.related != null) }
     LaunchedEffect(item.id) {
-        if (item.related.isEmpty() && cachedSnapshot?.related == null) actions.onBackfillRelated(item.id, item.type, { backfilledRelated = it }, { relatedDone = true }) else relatedDone = true
+        if (cachedSnapshot?.related == null) actions.onBackfillRelated(item.id, item.type, { backfilledRelated = it }, { relatedDone = true })
+        else relatedDone = true
     }
     val related = backfilledRelated ?: item.related
     // Recheck themes if missing

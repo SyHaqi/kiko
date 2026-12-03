@@ -186,6 +186,19 @@ data class MalProfile(
     val mangaPlanToRead: Int = 0,
 )
 
+// MAL's API hands tags/comments back HTML-escaped (& -> &amp;, ' -> &#039;, ...), so decode them
+// before they reach the edit sheet; otherwise every save re-escapes the already escaped text.
+internal fun unescapeMalHtml(text: String): String {
+    if (!text.contains('&')) return text
+    return Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);").replace(text) { m ->
+        when (val e = m.groupValues[1]) {
+            "amp" -> "&"; "lt" -> "<"; "gt" -> ">"; "quot" -> "\""; "apos" -> "'"
+            else -> (if (e[1] == 'x' || e[1] == 'X') e.substring(2).toIntOrNull(16) else e.substring(1).toIntOrNull())
+                ?.let { cp -> runCatching { String(Character.toChars(cp)) }.getOrNull() } ?: m.value
+        }
+    }
+}
+
 class MalApi(private val context: Context) {
     private val prefs = context.getSharedPreferences("mal_session", Context.MODE_PRIVATE)
     val signedIn get() = !prefs.getString("access_token", null).isNullOrBlank()
@@ -809,8 +822,8 @@ class MalApi(private val context: Context) {
             watchEndDate = s.optString("finish_date"),
             // "tags" comes back as
             // to the same comma-separated
-            notes = s.optJSONArray("tags")?.let { arr2 -> (0 until arr2.length()).map { arr2.getString(it) } }?.joinToString(", ") ?: "",
-            comments = s.optString("comments"),
+            notes = s.optJSONArray("tags")?.let { arr2 -> (0 until arr2.length()).map { arr2.getString(it) } }?.joinToString(", ")?.let { unescapeMalHtml(it) } ?: "",
+            comments = unescapeMalHtml(s.optString("comments")),
             isRewatching = if (kind == "anime") s.optBoolean("is_rewatching") else s.optBoolean("is_rereading"),
             timesRewatched = if (kind == "anime") s.optInt("num_times_rewatched") else s.optInt("num_times_reread"),
             rewatchValue = if (kind == "anime") s.optInt("rewatch_value") else s.optInt("reread_value"),
