@@ -707,9 +707,21 @@ class MalApi(private val context: Context) {
     }
 
     private suspend fun fetchList(kind: String): List<MediaItem> {
-        val body = authorized { get("$API/users/@me/${kind}list?limit=1000&nsfw=true&fields=${fields(kind)}") }
-        val arr = JSONObject(body).optJSONArray("data") ?: return emptyList()
-        return (0 until arr.length()).map { parseEntry(kind, arr.getJSONObject(it)) }
+        // MAL caps one page at 1000 entries and reports more via paging.next, so a list of
+        // 1000+ titles used to be silently truncated (new entries "vanished" after a reload).
+        // Follow offset pages until MAL stops returning paging.next.
+        val out = ArrayList<MediaItem>()
+        var offset = 0
+        while (true) {
+            val body = authorized { get("$API/users/@me/${kind}list?limit=1000&offset=$offset&nsfw=true&fields=${fields(kind)}") }
+            val json = JSONObject(body)
+            val arr = json.optJSONArray("data") ?: break
+            for (i in 0 until arr.length()) out += parseEntry(kind, arr.getJSONObject(i))
+            if (arr.length() == 0 || json.optJSONObject("paging")?.has("next") != true) break
+            offset += arr.length()
+            if (offset > 50_000) break
+        }
+        return out
     }
 
     // Parse node and status
