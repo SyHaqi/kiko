@@ -578,26 +578,62 @@ class MalApi(private val context: Context) {
         ForumTopicDetail(title = data.optString("title"), posts = posts, poll = poll, hasMore = json.optJSONObject("paging")?.has("next") == true, locked = data.optBoolean("is_locked"))
     }
 
-    // Latest news snapshots
+    // Latest news snapshots. What used to make Home's row slow, and what this does instead:
+    //  - the News board id was looked up through the full /forum/boards call on every launch -> remembered on disk;
+    //  - forumTopics(withThumbnails = true) also scraped five /news pages for tag labels this row never shows -> the
+    //    plain topic list is fetched (one request);
+    //  - covers were fetched for 16 topics (4 at a time) before the 10 newest were picked -> pick first, then fetch
+    //    only those;
+    //  - a topic's cover (first image of its opening post) never changes -> kept on disk, so after the first run a
+    //    refresh only fetches covers for topics it hasn't seen.
     suspend fun newsSnapshots(limit: Int = 10): List<NewsSnapshot> = withContext(Dispatchers.IO) {
-        // Cached after the first
-        // full /forum/boards round trip
-        val newsBoardId = newsBoardIdCache ?: forumBoards()
-            .flatMap { it.boards }
-            .firstOrNull { it.title.equals("News Discussion", ignoreCase = true) }
-            ?.id?.also { newsBoardIdCache = it }
-        ?: return@withContext emptyList()
-        // forumTopics' own sort=recent order is by last reply (see homeAnnouncement's doc
-        // comment below), so a news topic still collecting replies days later would outrank
-        // news that was actually posted more recently but hasn't picked up replies yet. Re-sort
-        // by created_at ourselves, same fix already used for homeAnnouncement, so this row
-        // always reflects what MAL's News board most recently posted, not what's most recently
-        // been talked about.
-        forumTopics(boardId = newsBoardId, limit = limit + 6, withThumbnails = true).items
+        val newsBoardId = newsBoardIdCache
+            ?: prefs.getInt("news_board_id", 0).takeIf { it > 0 }?.also { newsBoardIdCache = it }
+            ?: forumBoards()
+                .flatMap { it.boards }
+                .firstOrNull { it.title.equals("News Discussion", ignoreCase = true) }
+                ?.id?.also { newsBoardIdCache = it; prefs.edit().putInt("news_board_id", it).apply() }
+            ?: return@withContext emptyList()
+        // forumTopics' own sort=recent order is by last reply (see homeAnnouncement's doc comment below), so a news
+        // topic still collecting replies days later would outrank news that was actually posted more recently.
+        // Re-sort by created_at ourselves, so this row reflects what MAL's News board most recently posted. Two
+        // spare candidates cover topics whose first post has no image.
+        val candidates = forumTopics(boardId = newsBoardId, limit = limit + 6, withThumbnails = false).items
             .filterNot { it.isLocked }
             .sortedByDescending { runCatching { java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).parse(it.createdAt)?.time }.getOrNull() ?: 0L }
-            .mapNotNull { topic -> topic.imageUrl?.let { NewsSnapshot(topicId = topic.id, title = topic.title, imageUrl = it) } }
-            .take(limit)
+            .take(limit + 2)
+        val covers = readNewsCovers()
+        // At most 4 cover reads in flight: MAL's API slows down when a whole row is requested at once.
+        val gate = Semaphore(4)
+        val resolved = candidates.map { topic ->
+            async { topic to (covers[topic.id] ?: gate.withPermit { topicCoverUrl(topic.id) }) }
+        }.awaitAll()
+        resolved.forEach { (topic, url) -> if (url != null) covers[topic.id] = url }
+        writeNewsCovers(covers)
+        resolved.mapNotNull { (topic, url) -> url?.let { NewsSnapshot(topicId = topic.id, title = topic.title, imageUrl = it) } }.take(limit)
+    }
+
+    // One topic's cover = the first image of its opening post. The REST read can fail (rate limit, timeout) or come
+    // back with no posts for fresh topics, so fall back to the website page the topic screen itself reads.
+    private suspend fun topicCoverUrl(topicId: Int): String? {
+        val firstBody = runCatching { forumTopic(topicId, limit = 1) }.getOrNull()?.posts?.firstOrNull()?.body
+            ?: runCatching { MalForumScrapeApi().topic(topicId) }.getOrNull()?.posts?.firstOrNull()?.body
+        return firstBody?.let { firstImageUrl(it) }
+    }
+
+    // topic id -> cover URL, newest last, capped so it can't grow forever.
+    private fun readNewsCovers(): LinkedHashMap<Int, String> {
+        val out = LinkedHashMap<Int, String>()
+        runCatching {
+            val json = JSONObject(prefs.getString("news_covers", null) ?: return out)
+            json.keys().forEach { key -> key.toIntOrNull()?.let { id -> json.optString(key).takeIf { it.isNotBlank() }?.let { out[id] = it } } }
+        }
+        return out
+    }
+    private fun writeNewsCovers(covers: LinkedHashMap<Int, String>) {
+        val json = JSONObject()
+        covers.entries.toList().takeLast(80).forEach { json.put(it.key.toString(), it.value) }
+        prefs.edit().putString("news_covers", json.toString()).apply()
     }
 
     // Home's "MAL Announcement" card — the most recently *created* topic in

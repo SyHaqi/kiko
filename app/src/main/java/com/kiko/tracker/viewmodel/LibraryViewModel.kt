@@ -2349,15 +2349,32 @@ class LibraryViewModel : ViewModel() {
     fun loadNewsSnapshots(context: Context, force: Boolean = false) {
         val api = MalApi(context)
         if ((newsSnapshotsLoaded && !force) || !api.signedIn) return
+        // Last launch's row straight away, so Home isn't empty while the fresh one loads (its images are in the
+        // image cache already); the fresh row replaces it as soon as it arrives.
+        if (newsSnapshots.isEmpty()) newsSnapshots = readCachedNewsSnapshots(context)
         newsSnapshotsLoaded = true
         newsSnapshotsLoading = true
         viewModelScope.launch {
             runCatching { api.newsSnapshots() }
-                .onSuccess { newsSnapshots = it }
+                .onSuccess { fresh -> if (fresh.isNotEmpty()) { newsSnapshots = fresh; saveNewsSnapshots(context, fresh) } }
                 // Fail silently, no banner
                 .onFailure { newsSnapshotsLoaded = false }
             newsSnapshotsLoading = false
         }
+    }
+
+    private fun readCachedNewsSnapshots(context: Context): List<NewsSnapshot> = runCatching {
+        val arr = org.json.JSONArray(settingsPrefs(context).getString("home_news_snapshots", null) ?: return emptyList())
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            val image = o.optString("img")
+            if (image.isBlank()) null else NewsSnapshot(topicId = o.optInt("id"), title = o.optString("title"), imageUrl = image)
+        }
+    }.getOrDefault(emptyList())
+    private fun saveNewsSnapshots(context: Context, snapshots: List<NewsSnapshot>) {
+        val arr = org.json.JSONArray()
+        snapshots.forEach { arr.put(org.json.JSONObject().put("id", it.topicId).put("title", it.title).put("img", it.imageUrl)) }
+        settingsPrefs(context).edit().putString("home_news_snapshots", arr.toString()).apply()
     }
 
     // Home's compact "Last Updated List" + the full History screen reached
