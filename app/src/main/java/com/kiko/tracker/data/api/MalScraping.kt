@@ -23,8 +23,9 @@ const val MAL_DESKTOP_USER_AGENT =
 // GET a MAL page
 // same request/response/error-handling shape by
 // always throws the same
-fun OkHttpClient.fetchMalDocument(url: String, userAgent: String = MAL_DESKTOP_USER_AGENT): Document {
-    val request = Request.Builder().url(url).header("User-Agent", userAgent).build()
+fun OkHttpClient.fetchMalDocument(url: String, userAgent: String = MAL_DESKTOP_USER_AGENT, cookie: String? = null): Document {
+    val request = Request.Builder().url(url).header("User-Agent", userAgent)
+        .apply { if (!cookie.isNullOrBlank()) header("Cookie", cookie) }.build()
     newCall(request).execute().use { resp ->
         val body = resp.body?.string() ?: ""
         if (!resp.isSuccessful) throw IOException("MAL request failed (${resp.code}): $url")

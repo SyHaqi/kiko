@@ -1246,11 +1246,21 @@ private val FormatSizes = listOf(25, 50, 75, 100, 125, 150, 175, 200).map { "$it
                             entry.tags.forEach { tag -> if (tag in ReviewVerdictTags) VerdictChip(tag, showLabel = true) else ReviewTagChip(tag) }
                         }
                     }
+                    // The review as MAL formatted it: bold / italic / underline / strike, colours, links, images, quotes, and
+                    // spoilers kept hidden behind a tap (same renderer as forum posts). A review that arrived without
+                    // BBCode (body empty) is shown as the plain text it has.
                     SelectionContainer {
-                        Text(
-                            entry.review, color = c.ink, fontSize = 14.sp, lineHeight = 22.sp,
-                            modifier = Modifier.padding(top = 18.dp),
-                        )
+                        if (entry.body.isNotBlank()) {
+                            ForumBody(
+                                entry.body, Modifier.padding(top = 18.dp),
+                                background = c.background, textSize = 14f, lineHeight = 1.57f, blockSpacing = 12.dp,
+                            )
+                        } else {
+                            Text(
+                                entry.review, color = c.ink, fontSize = 14.sp, lineHeight = 22.sp,
+                                modifier = Modifier.padding(top = 18.dp),
+                            )
+                        }
                     }
                     // MAL reactions (top emojis + total), same readout as the review cards.
                     ReviewReactions(entry, Modifier.padding(top = 18.dp), emojiSize = 15.sp, countSize = 13.sp)
@@ -2071,7 +2081,8 @@ fun formatForumDate(raw: String): String {
     } catch (e: Exception) { raw.take(10) }
 }
 
-// Profile section
+// Profile section
+
 // (dark-mode shade, light-mode shade) per hue.
 private val NewsTagRed = Color(0xFFFF8A80) to Color(0xFFC62828)
 private val NewsTagAmber = Color(0xFFFFB74D) to Color(0xFF9A5B00)

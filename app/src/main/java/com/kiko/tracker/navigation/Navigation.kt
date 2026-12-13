@@ -1152,11 +1152,13 @@ fun TopScreen.isFullPage() = this is TopScreen.Detail || this is TopScreen.Ranki
                                         is TopScreen.ReviewList -> ReviewListScreen(
                                             item = screen.item,
                                             onBack = { reviewListOpen = null },
-                                            onLoad = { onFound, onDone -> vm.loadReviews(screen.item, onFound, onDone) },
+                                            onLoadPage = { query, page, onResult, onError -> vm.loadReviewPage(context, screen.item, query, page, onResult, onError) },
                                             onOpenReview = { rev -> reviewOpen = rev to screen.item.title },
                                             onWriteReview = { writeReviewOpen = screen.item },
                                             canWriteReview = vm.trackedStatus(screen.item).let { it != null && it != WatchStatus.Plan },
-                                            initialReviews = vm.peekDetailCache(screen.item.id, screen.item.type)?.reviews.orEmpty(),
+                                            canFilterFriends = vm.hasMalWebSession(context),
+                                            initialState = vm.getReviewListState(screen.item),
+                                            onSaveState = { state -> vm.saveReviewListState(screen.item, state) },
                                             initialScroll = vm.getReviewListScroll(screen.item.id, screen.item.type),
                                             onLeaveScroll = { offset -> vm.saveReviewListScroll(screen.item.id, screen.item.type, offset) },
                                         )

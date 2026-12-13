@@ -103,6 +103,9 @@ import com.kiko.tracker.data.model.RelationEdge
 import com.kiko.tracker.data.model.RelationGraphData
 import com.kiko.tracker.data.model.graphKey
 import com.kiko.tracker.data.model.ReviewEntry
+import com.kiko.tracker.data.model.ReviewListState
+import com.kiko.tracker.data.model.ReviewPage
+import com.kiko.tracker.data.model.ReviewQuery
 import com.kiko.tracker.data.model.ScoreStats
 import com.kiko.tracker.data.model.SeasonName
 import com.kiko.tracker.data.model.SeasonalSort
@@ -290,6 +293,9 @@ class LibraryViewModel : ViewModel() {
         var statusDistribution: StatusDistribution? = null,
         var characters: List<CharacterEntry>? = null,
         var reviews: List<ReviewEntry>? = null,
+        // What the full Reviews page was last showing (query + every page loaded so far), so reopening it from a
+        // single review lands back on it. Starts as the same first page the Detail row loads.
+        var reviewListState: ReviewListState? = null,
         var scoreStats: ScoreStats? = null,
         var stacks: List<StackSummary>? = null,
         // Recent News / Recent
@@ -3114,15 +3120,40 @@ class LibraryViewModel : ViewModel() {
         val intId = item.id.toIntOrNull()
         if (intId == null) { onDone(); return }
         viewModelScope.launch {
-            runCatching { MalDetailScrapeApi().fetchReviews(intId, item.type, item.title) }
-                .onSuccess { cache.reviews = it; if (it.isNotEmpty()) onFound(it) }
+            runCatching { MalDetailScrapeApi().fetchReviewPage(intId, item.type, item.title) }
+                .onSuccess { page ->
+                    cache.reviews = page.reviews
+                    // The same page doubles as the Reviews page's starting state, so opening it doesn't refetch.
+                    if (cache.reviewListState == null) cache.reviewListState = ReviewListState(ReviewQuery(), page.reviews, 2, page.hasMore, page.matched, page.total)
+                    if (page.reviews.isNotEmpty()) onFound(page.reviews)
+                }
             onDone()
         }
     }
 
     // Drops this title's cached reviews after the user publishes one, so the Reviews list
     // refetches from MAL instead of replaying the pre-publish list.
-    fun invalidateReviews(item: MediaItem) { detailCache(item.id, item.type).reviews = null }
+    fun invalidateReviews(item: MediaItem) { detailCache(item.id, item.type).let { it.reviews = null; it.reviewListState = null } }
+
+    fun getReviewListState(item: MediaItem): ReviewListState? = detailCache(item.id, item.type).reviewListState
+    fun saveReviewListState(item: MediaItem, state: ReviewListState) { detailCache(item.id, item.type).reviewListState = state }
+
+    // True when there's a saved MAL website session — what the Reviews page's "My Friends only" filter needs.
+    fun hasMalWebSession(context: Context): Boolean = MalSessionCookie(context).has()
+
+    // One page of the full Reviews page for a sort / filter query (page 1-based, 20 reviews each).
+    // [onError] gets a message fit to show as-is.
+    fun loadReviewPage(context: Context, item: MediaItem, query: ReviewQuery, page: Int, onResult: (ReviewPage) -> Unit, onError: (String) -> Unit) {
+        val intId = item.id.toIntOrNull()
+        if (intId == null) { onError("Couldn't load reviews for this title"); return }
+        val cookie = if (query.friendsOnly) MalSessionCookie(context).get() else null
+        if (query.friendsOnly && cookie.isNullOrBlank()) { onError("Sign in to MyAnimeList's website from Profile to filter by friends"); return }
+        viewModelScope.launch {
+            runCatching { MalDetailScrapeApi().fetchReviewPage(intId, item.type, item.title, query, page, cookie) }
+                .onSuccess(onResult)
+                .onFailure { onError(it.message?.takeIf { m -> m.isNotBlank() } ?: "Couldn't load reviews") }
+        }
+    }
 
     // Community score breakdown for
     // Status distribution. Its own

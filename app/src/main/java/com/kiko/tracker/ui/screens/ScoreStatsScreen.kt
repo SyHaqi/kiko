@@ -8,6 +8,7 @@ import com.kiko.tracker.ui.components.KikoLoadingIndicator
 import com.kiko.tracker.ui.components.headerEdgeEnd
 import com.kiko.tracker.ui.components.headerEdgeStart
 import com.kiko.tracker.ui.components.HeaderTitleSubtitle
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -16,6 +17,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -28,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -37,6 +42,12 @@ import com.kiko.tracker.data.api.AnimeForumFilter
 import com.kiko.tracker.data.api.ForumTopic
 import com.kiko.tracker.data.model.MediaItem
 import com.kiko.tracker.data.model.ReviewEntry
+import com.kiko.tracker.data.model.ReviewFilter
+import com.kiko.tracker.data.model.ReviewFilterState
+import com.kiko.tracker.data.model.ReviewListState
+import com.kiko.tracker.data.model.ReviewPage
+import com.kiko.tracker.data.model.ReviewQuery
+import com.kiko.tracker.data.model.ReviewSort
 import com.kiko.tracker.data.model.ReviewReactionEmojis
 import com.kiko.tracker.data.model.ReviewVerdictTags
 import com.kiko.tracker.data.model.ScoreStats
@@ -87,59 +98,162 @@ import com.kiko.tracker.ui.theme.kikoPillShape
 }
 
 // Full "Reviews" page opened from Detail's Reviews row "See more" (see
-// TopScreen.ReviewList). onLoad re-runs the same cached loader the row already
-// used (LibraryViewModel.loadReviews), so this doesn't re-hit MAL. Tapping a review
-// opens the full ReviewScreen on top of this page (reviewOpen outranks it in
-// Navigation.kt) rather than dismissing it, so this composable is torn down and
-// rebuilt when that happens — initialReviews/initialScroll seed it back to exactly
-// where it was instead of a fresh "loading" state, and onLeaveScroll captures the
-// scroll position on that same teardown.
+// TopScreen.ReviewList). Mirrors the controls on MAL's own Reviews page:
+//  - One Sort & filter sheet, opened from the filter icon in the top bar (badged with the number of active
+//    filters): Sort by Suggested / Most voted / Newest / Oldest, the three verdicts and four categories (each
+//    tap-cycling include -> exclude -> off the way MAL's chips do), plus the Preliminary, Spoiler and
+//    My Friends only toggles.
+//  - Write a review: a FAB at the bottom right; Back to top sits at the bottom left.
+//  - "Showing N of M": MAL's "Filtered Results" line.
+// Reviews arrive 20 a page and the next page loads as the end comes into view. Every change of sort or filter is
+// a fresh request to MAL (it does the filtering), and an answer for an older query is dropped if the person has
+// already moved on.
 //
-// Rows are grouped tonal rows (big outer corners, tight inner ones, a 2dp gap
-// instead of dividers) — same look as Clubs / Settings / Detail info rows.
+// Tapping a review opens the full ReviewScreen on top of this page (reviewOpen outranks it in Navigation.kt)
+// rather than dismissing it, so this composable is torn down and rebuilt when that happens — initialState
+// (query, every page loaded so far, how to continue) and initialScroll seed it back to exactly where it was
+// instead of a fresh "loading" state, and onSaveState / onLeaveScroll capture both on that same teardown.
+//
+// Rows are grouped tonal rows (big outer corners, tight inner ones, a 2dp gap instead of dividers) — same look
+// as Clubs / Settings / Detail info rows.
 @Composable fun ReviewListScreen(
     item: MediaItem, onBack: () -> Unit,
-    onLoad: ((List<ReviewEntry>) -> Unit, () -> Unit) -> Unit,
+    // (query, page, onResult, onError): one page of reviews for a query.
+    onLoadPage: (ReviewQuery, Int, (ReviewPage) -> Unit, (String) -> Unit) -> Unit,
     onOpenReview: (ReviewEntry) -> Unit,
     onWriteReview: () -> Unit = {},
     // Only titles in the user's list as Watching/Reading, Completed, On Hold or Dropped can be reviewed.
     canWriteReview: Boolean = true,
-    initialReviews: List<ReviewEntry> = emptyList(),
+    // "My Friends only" reads the signed-in MAL website session; without one the switch is shown but disabled.
+    canFilterFriends: Boolean = false,
+    initialState: ReviewListState? = null,
+    onSaveState: (ReviewListState) -> Unit = {},
     initialScroll: Int = 0,
     onLeaveScroll: (Int) -> Unit = {},
 ) {
     val c = LocalKikoColors.current
     BackHandler(onBack = onBack)
-    var reviews by remember(item.id, item.type) { mutableStateOf(initialReviews) }
-    var loading by remember(item.id, item.type) { mutableStateOf(initialReviews.isEmpty()) }
+    var query by remember(item.id, item.type) { mutableStateOf(initialState?.query ?: ReviewQuery()) }
+    var reviews by remember(item.id, item.type) { mutableStateOf(initialState?.reviews.orEmpty()) }
+    var nextPage by remember(item.id, item.type) { mutableStateOf(initialState?.nextPage ?: 1) }
+    var hasMore by remember(item.id, item.type) { mutableStateOf(initialState?.hasMore ?: false) }
+    var matched by remember(item.id, item.type) { mutableStateOf(initialState?.matched ?: -1) }
+    var total by remember(item.id, item.type) { mutableStateOf(initialState?.total ?: -1) }
+    var loading by remember(item.id, item.type) { mutableStateOf(initialState == null) }
+    var loadingMore by remember(item.id, item.type) { mutableStateOf(false) }
+    var error by remember(item.id, item.type) { mutableStateOf<String?>(null) }
+    var filterOpen by remember { mutableStateOf(false) }
+    // Bumped by every request: an answer that comes back after the query changed (or the page was left) is ignored.
+    var requestId by remember { mutableStateOf(0) }
+    val loadPage by rememberUpdatedState(onLoadPage)
     val scrollState = rememberScrollState(initial = initialScroll)
     val scope = rememberCoroutineScope()
     val showGoToTop by remember { derivedStateOf { scrollState.value > 600 } }
-    LaunchedEffect(item.id, item.type) { onLoad({ reviews = it }, { loading = false }) }
-    DisposableEffect(item.id, item.type) {
-        onDispose { onLeaveScroll(scrollState.value) }
+
+    fun fetch(q: ReviewQuery, page: Int) {
+        requestId += 1
+        val id = requestId
+        if (page == 1) loading = true else loadingMore = true
+        error = null
+        loadPage(q, page, { result ->
+            if (id == requestId) {
+                val seen = if (page == 1) emptySet<Int>() else reviews.map { it.malId }.toSet()
+                reviews = if (page == 1) result.reviews else reviews + result.reviews.filter { it.malId !in seen }
+                nextPage = page + 1
+                hasMore = result.hasMore && result.reviews.isNotEmpty()
+                if (result.matched >= 0) matched = result.matched
+                if (result.total >= 0) total = result.total
+                loading = false
+                loadingMore = false
+            }
+        }, { message ->
+            if (id == requestId) { error = message; loading = false; loadingMore = false }
+        })
     }
+
+    fun applyQuery(q: ReviewQuery) {
+        if (q == query) return
+        query = q
+        reviews = emptyList(); nextPage = 1; hasMore = false; matched = -1
+        scope.launch { scrollState.scrollTo(0) }
+        fetch(q, 1)
+    }
+
+    // First open without anything cached (the Detail row hadn't loaded, or failed): fetch page 1.
+    LaunchedEffect(item.id, item.type) { if (initialState == null) fetch(query, 1) }
+    // Next page as the end comes into view. Emits the page to fetch (or -1), so each page triggers once.
+    LaunchedEffect(item.id, item.type) {
+        snapshotFlow {
+            val nearEnd = scrollState.maxValue - scrollState.value < 900
+            if (nearEnd && hasMore && !loading && !loadingMore && error == null) nextPage else -1
+        }.distinctUntilChanged().collect { page -> if (page > 0) fetch(query, page) }
+    }
+    DisposableEffect(item.id, item.type) {
+        onDispose {
+            requestId += 1
+            onSaveState(ReviewListState(query, reviews, nextPage, hasMore, matched, total))
+            onLeaveScroll(scrollState.value)
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = KikoHeader.BackTop, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack, modifier = Modifier.headerEdgeStart()) { Icon(Icons.Rounded.ArrowBack, "Back", tint = c.ink, modifier = Modifier.size(24.dp)) }
             HeaderTitleSubtitle("Reviews", item.displayTitle(), Modifier.weight(1f))
-            if (canWriteReview) {
-                IconButton(onClick = onWriteReview, modifier = Modifier.headerEdgeEnd()) {
-                    Icon(Icons.Rounded.Edit, "Write a review", tint = c.primary, modifier = Modifier.size(24.dp))
+            IconButton(onClick = { filterOpen = true }, modifier = Modifier.headerEdgeEnd()) {
+                BadgedBox(badge = {
+                    if (query.filterCount > 0) Badge(containerColor = c.primary, contentColor = c.onPrimary) { Text(query.filterCount.toString(), fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                }) {
+                    Icon(Icons.Rounded.Tune, "Sort and filter", tint = c.primary, modifier = Modifier.size(24.dp))
+                }
+            }
+        }
+        // MAL's "Filtered Results: N / M".
+        val countLine = when {
+            matched < 0 -> null
+            query.filterCount > 0 && total >= 0 && matched != total -> "$matched of $total ${if (total == 1) "review" else "reviews"} match"
+            else -> "$matched ${if (matched == 1) "review" else "reviews"}"
+        }
+        // Count (MAL's "Filtered Results") with a quick way out of the filters, shown even while loading or when
+        // nothing matches so a filter that came back empty can be backed out of right there.
+        if (countLine != null || query.filterCount > 0) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(countLine.orEmpty(), color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                if (query.filterCount > 0) {
+                    TextButton(onClick = { applyQuery(ReviewQuery(sort = query.sort)) }, colors = ButtonDefaults.textButtonColors(contentColor = c.primary)) { Text("Clear filters", fontSize = 12.sp) }
                 }
             }
         }
         Box(Modifier.weight(1f)) {
             Box(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize().verticalScroll(scrollState).padding(horizontal = 14.dp).padding(bottom = if (showGoToTop) 90.dp else 24.dp)) {
+                Column(Modifier.fillMaxSize().verticalScroll(scrollState).padding(horizontal = 14.dp).padding(bottom = if (showGoToTop || canWriteReview) 90.dp else 24.dp)) {
                     when {
                         loading && reviews.isEmpty() -> Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
                             KikoLoadingIndicator(color = c.primary, size = 28.dp)
                         }
-                        reviews.isEmpty() -> Text("No reviews yet.", color = c.muted, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 40.dp))
-                        else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            reviews.forEachIndexed { i, rev ->
-                                key(rev.malId) { ReviewListItem(rev, forumGroupShape(i, reviews.size), onClick = { onOpenReview(rev) }) }
+                        error != null && reviews.isEmpty() -> Column(Modifier.fillMaxWidth().padding(top = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(error.orEmpty(), color = c.muted, fontSize = 13.sp, textAlign = TextAlign.Center)
+                            TextButton(onClick = { fetch(query, 1) }, colors = ButtonDefaults.textButtonColors(contentColor = c.primary)) { Text("Try again") }
+                        }
+                        reviews.isEmpty() -> Column(Modifier.fillMaxWidth().padding(top = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(if (query.filterCount > 0) "No reviews match these filters." else "No reviews yet.", color = c.muted, fontSize = 13.sp, textAlign = TextAlign.Center)
+                            if (query.filterCount > 0) {
+                                TextButton(onClick = { applyQuery(ReviewQuery(sort = query.sort)) }, colors = ButtonDefaults.textButtonColors(contentColor = c.primary)) { Text("Clear filters") }
+                            }
+                        }
+                        else -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                reviews.forEachIndexed { i, rev ->
+                                    key(rev.malId) { ReviewListItem(rev, forumGroupShape(i, reviews.size), onClick = { onOpenReview(rev) }) }
+                                }
+                            }
+                            // Footer: the next page loading, a failed page's retry, or nothing at the end of the list.
+                            when {
+                                loadingMore -> Box(Modifier.fillMaxWidth().padding(vertical = 20.dp), contentAlignment = Alignment.Center) { KikoLoadingIndicator(color = c.primary, size = 24.dp) }
+                                error != null -> Column(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(error.orEmpty(), color = c.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                                    TextButton(onClick = { fetch(query, nextPage) }, colors = ButtonDefaults.textButtonColors(contentColor = c.primary)) { Text("Try again") }
+                                }
                             }
                         }
                     }
@@ -147,10 +261,105 @@ import com.kiko.tracker.ui.theme.kikoPillShape
                 GoToTopButton(
                     visible = showGoToTop,
                     onClick = { scope.launch { scrollState.animateScrollTo(0) } },
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 20.dp),
+                    modifier = Modifier.align(Alignment.BottomStart).padding(start = 14.dp, bottom = 20.dp),
                 )
+                // Only titles in the user's list can be reviewed (canWriteReview).
+                if (canWriteReview) {
+                    ExtendedFloatingActionButton(
+                        onClick = onWriteReview,
+                        containerColor = c.primary, contentColor = c.onPrimary,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),
+                        icon = { Icon(Icons.Rounded.Edit, null) },
+                        text = { Text("Write a review", fontWeight = FontWeight.Bold) },
+                    )
+                }
             }
         }
+    }
+    if (filterOpen) {
+        ReviewFilterSheet(
+            query = query, canFilterFriends = canFilterFriends,
+            onApply = { applyQuery(it); filterOpen = false },
+            onDismiss = { filterOpen = false },
+        )
+    }
+}
+
+// Sort + MAL's Filter panel as one sheet. Edits a draft; "Show reviews" applies it in one request instead of one per tap.
+@Composable private fun ReviewFilterSheet(query: ReviewQuery, canFilterFriends: Boolean, onApply: (ReviewQuery) -> Unit, onDismiss: () -> Unit) {
+    val c = LocalKikoColors.current
+    var draft by remember { mutableStateOf(query) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss, containerColor = c.surfaceContainerLow,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(Modifier.padding(horizontal = 22.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
+            Text("Sort & filter", style = MaterialTheme.typography.headlineSmall, color = c.ink, modifier = Modifier.padding(bottom = 16.dp))
+            Text("Sort by", color = c.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                ReviewSort.entries.forEach { option ->
+                    FilterChip(selected = draft.sort == option, onClick = { draft = draft.copy(sort = option) }, label = { Text(option.label) }, colors = kikoFilterChipColors())
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text("Tap a chip once to include it, twice to leave it out.", color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
+            ReviewFilterGroup("Your feelings", ReviewFilter.entries.filter { it.isVerdict }, draft) { draft = it }
+            Spacer(Modifier.height(14.dp))
+            ReviewFilterGroup("Categories", ReviewFilter.entries.filter { !it.isVerdict }, draft) { draft = it }
+            Spacer(Modifier.height(10.dp))
+            ReviewToggleRow("Preliminary reviews", "Written before the title finished", draft.preliminary) { draft = draft.copy(preliminary = it) }
+            ReviewToggleRow("Reviews with spoilers", "Marked as containing spoilers", draft.spoilers) { draft = draft.copy(spoilers = it) }
+            ReviewToggleRow(
+                "My friends only", if (canFilterFriends) "Only reviews written by people on your MAL friends list" else "Needs your MyAnimeList website login (Profile)",
+                draft.friendsOnly && canFilterFriends, enabled = canFilterFriends,
+            ) { draft = draft.copy(friendsOnly = it) }
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { draft = ReviewQuery(sort = draft.sort) }, enabled = draft.filterCount > 0,
+                    colors = ButtonDefaults.textButtonColors(contentColor = c.primary),
+                ) { Text("Reset") }
+                Spacer(Modifier.weight(1f))
+                Button(onClick = { onApply(draft) }, colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary)) { Text("Show reviews") }
+            }
+        }
+    }
+}
+
+@Composable private fun ReviewFilterGroup(title: String, filters: List<ReviewFilter>, draft: ReviewQuery, onChange: (ReviewQuery) -> Unit) {
+    val c = LocalKikoColors.current
+    Text(title, color = c.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        filters.forEach { f ->
+            val state = draft.stateOf(f)
+            val mark: (@Composable () -> Unit)? = when (state) {
+                ReviewFilterState.Off -> null
+                ReviewFilterState.Include -> { { Icon(Icons.Rounded.Check, null, modifier = Modifier.size(FilterChipDefaults.IconSize)) } }
+                ReviewFilterState.Exclude -> { { Icon(Icons.Rounded.Close, null, modifier = Modifier.size(FilterChipDefaults.IconSize)) } }
+            }
+            FilterChip(
+                selected = state != ReviewFilterState.Off,
+                onClick = { onChange(draft.withFilter(f, state.next())) },
+                label = { Text(f.label, textDecoration = if (state == ReviewFilterState.Exclude) TextDecoration.LineThrough else null) },
+                leadingIcon = mark,
+                colors = if (state == ReviewFilterState.Exclude) FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = c.danger.copy(alpha = 0.16f), selectedLabelColor = c.danger, selectedLeadingIconColor = c.danger,
+                ) else kikoFilterChipColors(),
+            )
+        }
+    }
+}
+
+@Composable private fun ReviewToggleRow(title: String, subtitle: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    val c = LocalKikoColors.current
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(kikoCorner(14.dp))).kikoClickable(scale = 0.99f, enabled = enabled) { onChange(!checked) }.padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = if (enabled) c.ink else c.muted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 1.dp))
+        }
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled, colors = SwitchDefaults.colors(checkedThumbColor = c.onPrimary, checkedTrackColor = c.primary))
     }
 }
 

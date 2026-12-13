@@ -211,7 +211,67 @@ data class CharacterEntry(val malId: Int, val name: String, val image: String, v
 
 data class ReviewEntry(val malId: Int, val username: String, val userImage: String, val review: String, val score: Int, val tags: List<String> = emptyList(), val reactionScore: Int = 0, val isSpoiler: Boolean = false, val url: String = "",
     // Per-reaction counts in MAL's fixed order (see ReviewReactionEmojis); empty when unknown. [date] is MAL's "Jun 19, 2026".
-                       val reactionCounts: List<Int> = emptyList(), val date: String = "")
+                       val reactionCounts: List<Int> = emptyList(), val date: String = "",
+    // The review text as BBCode, with MAL's formatting kept (bold / italic / underline / strike, colour, links, images,
+    // lists, quotes and [spoiler] blocks) so the full review page can render it with ForumBody. [review] above is the
+    // plain-text version of the same thing (spoilers blanked out) for the card and list previews. Empty when the review
+    // came from a source that only has plain text, in which case the page falls back to [review].
+                       val body: String = "")
+
+// MAL's review sort menu. [param] is the value of the `sort=` query parameter.
+enum class ReviewSort(val param: String, val label: String) {
+    Suggested("suggested", "Suggested"),
+    MostVoted("mostvoted", "Most voted"),
+    Newest("newest", "Newest"),
+    Oldest("oldest", "Oldest"),
+}
+
+// MAL's review filter chips. [id] is what goes into `filter_check` (include) / `filter_hide` (exclude). The first
+// three are the reviewer's verdict ("Your Feelings"); the other four are the categories reactions tag a review with.
+// Checked against the live site: picks inside "Your Feelings" widen the result (any of them), while a verdict plus a
+// category must both match.
+enum class ReviewFilter(val id: Int, val label: String, val isVerdict: Boolean) {
+    Recommended(1, "Recommended", true),
+    MixedFeelings(2, "Mixed Feelings", true),
+    NotRecommended(3, "Not Recommended", true),
+    Funny(4, "Funny", false),
+    Informative(5, "Informative", false),
+    WellWritten(6, "Well-written", false),
+    Creative(7, "Creative", false),
+}
+
+// Everything on MAL's Reviews page that changes which reviews come back, in one value: sort, the include / exclude
+// filter chips, and the three toggles. The defaults are what the app always showed before (suggested order, all
+// reviews, spoiler reviews included and labelled), so ReviewQuery() is "no filtering".
+data class ReviewQuery(
+    val sort: ReviewSort = ReviewSort.Suggested,
+    val include: Set<ReviewFilter> = emptySet(),
+    val exclude: Set<ReviewFilter> = emptySet(),
+    val preliminary: Boolean = true,
+    val spoilers: Boolean = true,
+    val friendsOnly: Boolean = false,
+) {
+    /** How many filters are active, i.e. the number on the Filter button. The sort order doesn't count. */
+    val filterCount: Int get() = include.size + exclude.size + (if (preliminary) 0 else 1) + (if (spoilers) 0 else 1) + (if (friendsOnly) 1 else 0)
+    fun stateOf(f: ReviewFilter): ReviewFilterState = when (f) { in include -> ReviewFilterState.Include; in exclude -> ReviewFilterState.Exclude; else -> ReviewFilterState.Off }
+    fun withFilter(f: ReviewFilter, state: ReviewFilterState): ReviewQuery = copy(
+        include = if (state == ReviewFilterState.Include) include + f else include - f,
+        exclude = if (state == ReviewFilterState.Exclude) exclude + f else exclude - f,
+    )
+}
+
+// MAL's chips cycle include -> exclude -> off on repeated taps.
+enum class ReviewFilterState { Off, Include, Exclude;
+    fun next(): ReviewFilterState = when (this) { Off -> Include; Include -> Exclude; Exclude -> Off }
+}
+
+// One page (MAL serves 20) of a Reviews query. [matched] / [total] are the "Filtered Results: matched / total" line
+// on the page (-1 when the page didn't show it).
+data class ReviewPage(val reviews: List<ReviewEntry>, val page: Int, val hasMore: Boolean, val matched: Int, val total: Int)
+
+// What the full Reviews page is showing, kept per title so coming back from a single review (which rebuilds the page)
+// lands on the same query, the same loaded pages and the same position.
+data class ReviewListState(val query: ReviewQuery, val reviews: List<ReviewEntry>, val nextPage: Int, val hasMore: Boolean, val matched: Int, val total: Int)
 // MAL's seven review reactions, in the order of data-reactions' "count" array:
 // Nice, Love it, Funny, Confusing, Informative, Well-written, Creative.
 val ReviewReactionEmojis = listOf("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83E\uDD28", "\uD83D\uDCA1", "\uD83D\uDCDD", "\uD83C\uDFA8")

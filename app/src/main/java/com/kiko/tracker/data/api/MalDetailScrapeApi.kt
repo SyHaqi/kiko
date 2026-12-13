@@ -16,12 +16,17 @@ import com.kiko.tracker.data.model.FeaturedTag
 import com.kiko.tracker.data.model.MediaType
 import com.kiko.tracker.data.model.RelatedEntry
 import com.kiko.tracker.data.model.ReviewEntry
+import com.kiko.tracker.data.model.ReviewPage
+import com.kiko.tracker.data.model.ReviewQuery
 import com.kiko.tracker.data.model.ScoreStats
 import com.kiko.tracker.data.model.TrailerEntry
+import com.kiko.tracker.ui.components.stripBbTags
 import com.kiko.tracker.ui.components.youTubeIdFrom
 import com.kiko.tracker.data.model.VoiceActorEntry
 
 private const val MAL = "https://myanimelist.net"
+// MAL serves a title's Reviews page 20 at a time.
+private const val REVIEWS_PER_PAGE = 20
 
 // The three tabs MAL's own per-title "Forum" subpage offers
 // (table#forumTopics.normal_header row at the top of
@@ -266,22 +271,54 @@ class MalDetailScrapeApi {
         runCatching { parseScoreStats(client.fetchMalDocument("$MAL/$kind/$id/stats")) }.getOrDefault(slugged ?: ScoreStats())
     }
 
-    // Reviews, scraped in place
-    // of the old Tenrai/Jikan
-    // proxy (which had started
-    // coming back empty). "spoiler=on"
-    // matches unchecking MAL's own
-    // "Spoiler" filter toggle, which
-    // otherwise hides spoiler reviews
-    // by default — same
-    // slug requirement as the
-    // other subpages above.
-    suspend fun fetchReviews(id: Int, type: MediaType, title: String): List<ReviewEntry> = withContext(Dispatchers.IO) {
+    // Reviews, scraped in place of the old Tenrai/Jikan proxy (which had started coming back empty). The query
+    // string is the one MAL's own Reviews page builds from its Sort / Filter controls — every name and value
+    // below was checked against the live site: sort=suggested|mostvoted|newest|oldest, filter_check / filter_hide
+    // = comma-separated filter ids (see ReviewFilter), preliminary=on|off, spoiler=on|off (on = spoiler reviews
+    // are included, same as unchecking MAL's own "Spoiler" toggle), p = page number (20 reviews a page).
+    // friends_only=on is the "My Friends only" toggle (read from MAL's own script, which whitelists
+    // t, sort, filter_check, filter_hide, preliminary, spoiler and friends_only): it only means anything with a
+    // signed-in session, so [cookie] is sent for it. Plain "friends" is not a parameter MAL knows.
+    // Same slug requirement as the other subpages above.
+    suspend fun fetchReviewPage(
+        id: Int, type: MediaType, title: String,
+        query: ReviewQuery = ReviewQuery(), page: Int = 1, cookie: String? = null,
+    ): ReviewPage = withContext(Dispatchers.IO) {
         val kind = if (type == MediaType.Anime) "anime" else "manga"
-        val slugged = runCatching { parseReviews(client.fetchMalDocument("$MAL/$kind/$id/${malSlug(title)}/reviews?spoiler=on")) }
-        if ((slugged.getOrNull()?.size ?: 0) > 0) return@withContext slugged.getOrThrow()
-        val fallback = runCatching { parseReviews(client.fetchMalDocument("$MAL/$kind/$id/reviews?spoiler=on")) }
-        fallback.getOrNull() ?: slugged.getOrDefault(emptyList())
+        val qs = reviewQueryString(query, page)
+        val slugged = runCatching { parseReviewPage(client.fetchMalDocument("$MAL/$kind/$id/${malSlug(title)}/reviews?$qs", cookie = cookie), page) }
+        // A filter that matches nothing is a real, empty answer (the page still prints "Filtered Results: 0 / N"),
+        // so only fall back to the slug-less URL when the slugged one failed or wasn't a reviews page at all.
+        if (slugged.getOrNull()?.let { it.total >= 0 || it.reviews.isNotEmpty() } == true) return@withContext slugged.getOrThrow()
+        val fallback = runCatching { parseReviewPage(client.fetchMalDocument("$MAL/$kind/$id/reviews?$qs", cookie = cookie), page) }
+        fallback.getOrNull() ?: slugged.getOrThrow()
+    }
+
+    // The default first page: what the Detail page's Reviews row shows.
+    suspend fun fetchReviews(id: Int, type: MediaType, title: String): List<ReviewEntry> =
+        runCatching { fetchReviewPage(id, type, title) }.getOrNull()?.reviews.orEmpty()
+
+    private fun reviewQueryString(q: ReviewQuery, page: Int): String = buildString {
+        append("sort=").append(q.sort.param)
+        append("&filter_check=").append(q.include.map { it.id }.sorted().joinToString(","))
+        append("&filter_hide=").append(q.exclude.map { it.id }.sorted().joinToString(","))
+        append("&preliminary=").append(if (q.preliminary) "on" else "off")
+        append("&spoiler=").append(if (q.spoilers) "on" else "off")
+        if (q.friendsOnly) append("&friends_only=on")
+        if (page > 1) append("&p=").append(page)
+    }
+
+    private val reviewCountsRegex = Regex("""([\d,]+)\s*/\s*([\d,]+)""")
+
+    internal fun parseReviewPage(doc: Document, page: Int): ReviewPage {
+        val reviews = parseReviews(doc, indexOffset = (page - 1) * REVIEWS_PER_PAGE)
+        // "Filtered Results: 6 / 6" — how many match the current filters / how many reviews the title has.
+        val counts = doc.selectFirst(".filtered-results-box")?.text()?.let { reviewCountsRegex.find(it) }
+        val matched = counts?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull() ?: -1
+        val total = counts?.groupValues?.get(2)?.replace(",", "")?.toIntOrNull() ?: -1
+        val moreLink = doc.select("a").any { it.text().trim().equals("More Reviews", ignoreCase = true) }
+        val hasMore = moreLink || (matched >= 0 && reviews.size >= REVIEWS_PER_PAGE && page * REVIEWS_PER_PAGE < matched)
+        return ReviewPage(reviews, page, hasMore, matched, total)
     }
 
     // Verdict tags ("Recommended", "Mixed
@@ -307,51 +344,37 @@ class MalDetailScrapeApi {
         return tags to spoiler
     }
 
-    // Rebuilds the review body
-    // from "div.text": MAL renders
-    // paragraph breaks as <br>
-    // rather than separate <p>
-    // tags, and tucks the
-    // rest of a long
-    // review inside a display:none
-    // "js-hidden" span (still real
-    // text to Jsoup, just
-    // hidden behind a "Read
-    // more" toggle in the
-    // browser) — so a
-    // plain .text() call would
-    // both flatten every paragraph
-    // onto one line and
-    // pull in the "..."
-    // ellipsis marker that sits
-    // between the visible and
-    // hidden portions. Walk the
-    // node tree instead: turn
-    // <br> into "\n", drop
-    // the ellipsis span, and
-    // collapse only the incidental
-    // whitespace from the source
-    // HTML's own indentation.
-    private fun textWithLineBreaks(el: Element): String {
-        val sb = StringBuilder()
-        fun walk(node: org.jsoup.nodes.Node) {
-            when (node) {
-                is TextNode -> sb.append(node.text())
-                is Element -> when {
-                    node.tagName() == "br" -> sb.append("\n")
-                    node.hasClass("js-visible") -> {}
-                    else -> node.childNodes().forEach(::walk)
-                }
-                else -> {}
-            }
-        }
-        el.childNodes().forEach(::walk)
-        return sb.toString()
+    // Rebuilds a review's text from "div.text" as BBCode, keeping MAL's formatting. The old version walked the
+    // node tree for text only (turning <br> into newlines), so bold / italic / underline / strike, colours,
+    // links, images, quotes and — worst — spoiler blocks all came out as unmarked plain text: a spoiler was
+    // printed in the clear. This reuses the forum scraper's htmlToBb, which already maps MAL's rendered post
+    // HTML onto the bracket tags ForumBody draws (tap-to-reveal [spoiler], [i], [b], [url], [img] ...).
+    //
+    // MAL cuts a long review into a visible start and the rest: the start ends in a "js-visible" span holding
+    // the "..." marker, and the rest sits in a display:none "js-hidden" span behind "Read more". The marker is
+    // dropped; the hidden part is ordinary content as far as Jsoup is concerned, so the two halves join up.
+    // (Whether the cut can land inside a formatted run — say mid-italic — hasn't been seen in a captured
+    // page, so that case is untested.)
+    internal fun reviewBodyBb(textDiv: Element): String {
+        val copy = textDiv.clone()
+        copy.select(".js-visible").remove()
+        return MalForumScrapeApi().htmlToBb(copy)
             .replace(Regex("[ \\t]+"), " ")
             .replace(Regex(" *\\n *"), "\n")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
     }
+
+    // Plain text of a review's BBCode for the card / list previews: tags removed, images and videos dropped, and
+    // every [spoiler] blanked out so a preview can't give away what the full page would have kept hidden.
+    private val bbSpoilerRegex = Regex("""\[spoiler(?:=[^\]]*)?](.*?)\[/spoiler]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val bbMediaRegex = Regex("""\[(img|yt)(?:=[^\]]*)?](.*?)\[/\1]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    internal fun reviewPreviewText(body: String): String =
+        stripBbTags(bbMediaRegex.replace(bbSpoilerRegex.replace(body, "\u2588\u2588\u2588"), ""))
+            .replace(Regex("[ \\t]+"), " ")
+            .replace(Regex(" *\\n *"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
 
     // mapIndexedNotNull rather than mapNotNull:
     // the index feeds a
@@ -372,10 +395,11 @@ class MalDetailScrapeApi {
     // negative, index-derived fallback can
     // never collide with a
     // genuine one.
-    internal fun parseReviews(doc: Document): List<ReviewEntry> =
+    internal fun parseReviews(doc: Document, indexOffset: Int = 0): List<ReviewEntry> =
         doc.select("div.review-element").mapIndexedNotNull { index, el ->
             val textDiv = el.selectFirst("div.text") ?: return@mapIndexedNotNull null
-            val text = textWithLineBreaks(textDiv)
+            val body = reviewBodyBb(textDiv)
+            val text = reviewPreviewText(body)
             if (text.isBlank()) return@mapIndexedNotNull null
             val profileLink = el.selectFirst("div.thumb a")?.attr("href").orEmpty()
             val username = el.selectFirst("div.username a")?.text()?.trim()?.takeIf { it.isNotBlank() }
@@ -394,7 +418,7 @@ class MalDetailScrapeApi {
             }.getOrDefault(emptyList())
             val date = el.selectFirst("div.update_at")?.text()?.trim().orEmpty()
             ReviewEntry(
-                malId = url.substringAfterLast("id=").toIntOrNull() ?: -(index + 1),
+                malId = url.substringAfterLast("id=").toIntOrNull() ?: -(indexOffset + index + 1),
                 username = username,
                 userImage = userImage,
                 review = text,
@@ -405,6 +429,7 @@ class MalDetailScrapeApi {
                 url = url,
                 reactionCounts = reactionCounts,
                 date = date,
+                body = body,
             )
         }
 
