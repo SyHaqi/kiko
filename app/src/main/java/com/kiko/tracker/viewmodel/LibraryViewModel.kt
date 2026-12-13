@@ -27,6 +27,8 @@ import androidx.compose.runtime.Stable
 import com.kiko.tracker.data.api.AiringInfo
 import com.kiko.tracker.data.api.AniListApi
 import com.kiko.tracker.data.api.AnimeForumFilter
+import com.kiko.tracker.data.api.ClubCategory
+import com.kiko.tracker.data.api.ClubSort
 import com.kiko.tracker.data.api.ClubsPage
 import com.kiko.tracker.data.api.ForumBoard
 import com.kiko.tracker.data.api.ForumCategory
@@ -253,6 +255,11 @@ class LibraryViewModel : ViewModel() {
     // live here instead of
     // torn down when the
     var clubsQuery by mutableStateOf(""); private set
+    // Sort + category of the club list (MAL's header sort links and category dropdown); kept here so they survive
+    // switching Community tabs like the query does. The category only applies to searches.
+    var clubsSort by mutableStateOf(ClubSort.LastComment); private set
+    var clubsCategory by mutableStateOf(ClubCategory.All); private set
+    fun setClubsFilter(sort: ClubSort, category: ClubCategory) { clubsSort = sort; clubsCategory = category }
     var clubsList by mutableStateOf<List<MalClub>>(emptyList()); private set
     var clubsPage by mutableStateOf(1); private set
     var clubsHasMore by mutableStateOf(false); private set

@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.nodes.TextNode
 
 private const val MAL = "https://myanimelist.net"
 
@@ -19,7 +20,34 @@ data class MalClub(
     val created: String = "",
     val description: String = "",
     val staff: List<ClubStaff> = emptyList(),
+    // Club list rows: "President: x" and the "Last Comment" column ("1 hour ago by x").
+    val president: String = "",
+    val lastComment: String = "",
+    // Club page: the "Pictures: N" stat, the line under "Club Type", and the Anime / Manga / Character Relations.
+    val pictureCount: Int = 0,
+    val typeNote: String = "",
+    val relations: ClubRelations = ClubRelations(),
 )
+data class ClubRelation(val id: Int, val name: String)
+data class ClubRelations(
+    val anime: List<ClubRelation> = emptyList(),
+    val manga: List<ClubRelation> = emptyList(),
+    val characters: List<ClubRelation> = emptyList(),
+) { val isEmpty: Boolean get() = anime.isEmpty() && manga.isEmpty() && characters.isEmpty() }
+data class ClubPicture(val id: Int, val thumb: String, val caption: String = "", val comments: Int = 0)
+data class ClubPictureDetail(val image: String, val caption: String, val comments: List<ClubPost>)
+
+// The sort links in the header of MAL's club list (clubs.php?sort=N). Last comment is the site's default, so it
+// sends nothing.
+enum class ClubSort(val param: Int?, val label: String) {
+    LastComment(null, "Last comment"), LastPost(3, "Last post"), Members(5, "Most members"), Name(1, "Name"),
+}
+// MAL's category dropdown (catid). It only narrows a search: the plain club list ignores it.
+enum class ClubCategory(val id: Int, val label: String) {
+    All(0, "All"), ActorsArtists(3, "Actors & Artists"), Anime(1, "Anime"), Characters(4, "Characters"),
+    Cities(8, "Cities & Neighborhoods"), Companies(5, "Companies"), Conventions(2, "Conventions"), Games(6, "Games"),
+    Japan(7, "Japan"), Manga(10, "Manga"), Music(9, "Music"), Other(12, "Other"), Schools(11, "Schools"),
+}
 data class ClubStaff(val username: String, val url: String = "", val role: String = "")
 data class ClubMember(val username: String, val url: String = "", val image: String = "")
 // One post in a
@@ -63,16 +91,28 @@ class ClubsApi {
         return out
     }
 
+    // One "<Kind> Relations" block of the club sidebar: a div.borderClass per title/character with a relative link
+    // like "anime/1" or "character/19119".
+    private fun relationsAfter(doc: Document, heading: String, kind: String): List<ClubRelation> =
+        sectionAfterHeading(doc, heading).filter { it.hasClass("borderClass") }.mapNotNull { row ->
+            val a = row.selectFirst("a[href]") ?: return@mapNotNull null
+            val id = Regex("$kind/(\\d+)").find(a.attr("href"))?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+            ClubRelation(id, a.text().trim())
+        }
+
     // Browse/search clubs — verified
     // results page. Pagination is
     // Browse (blank query) and
     // browse is the bare
     // listing), search adds cat/catid/action/q.
-    suspend fun search(query: String = "", page: Int = 1): ClubsPage = withContext(Dispatchers.IO) {
+    // The plain list takes only sort + page; a query (MAL wants 3+ characters) goes through action=find, which
+    // also takes the category. Both accept sort=.
+    suspend fun search(query: String = "", page: Int = 1, sort: ClubSort = ClubSort.LastComment, category: ClubCategory = ClubCategory.All): ClubsPage = withContext(Dispatchers.IO) {
+        val sortQuery = sort.param?.let { "&sort=$it" }.orEmpty()
         val url = if (query.isBlank()) {
-            "$MAL/clubs.php?p=$page"
+            "$MAL/clubs.php?p=$page$sortQuery"
         } else {
-            "$MAL/clubs.php?cat=club&catid=0&action=find&p=$page&q=" + java.net.URLEncoder.encode(query, "UTF-8")
+            "$MAL/clubs.php?cat=club&catid=${category.id}&action=find&p=$page$sortQuery&q=" + java.net.URLEncoder.encode(query.trim(), "UTF-8")
         }
         val doc = fetchDoc(url)
         val items = parseClubList(doc)
@@ -88,8 +128,11 @@ class ClubsApi {
             val id = Regex("cid=(\\d+)").find(nameLink.attr("href"))?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
             val name = nameLink.text().trim()
             val description = row.selectFirst(".informantion div.word-break")?.text()?.trim().orEmpty()
-            val members = row.select("td.ac").getOrNull(0)?.text()?.trim()?.replace(",", "")?.toIntOrNull() ?: 0
-            MalClub(id = id, name = name, url = nameLink.absUrl("href"), image = imageUrl(row), members = members, description = description)
+            val centered = row.select("td.ac")
+            val members = centered.getOrNull(0)?.text()?.trim()?.replace(",", "")?.toIntOrNull() ?: 0
+            val president = row.selectFirst(".informantion a[href*=/profile/]")?.text()?.trim().orEmpty()
+            val lastComment = centered.getOrNull(1)?.text()?.trim().orEmpty()
+            MalClub(id = id, name = name, url = nameLink.absUrl("href"), image = imageUrl(row), members = members, description = description, president = president, lastComment = lastComment)
         }
     }
 
@@ -130,16 +173,32 @@ class ClubsApi {
             val role = Regex("\\(([^)]+)\\)").find(row.text())?.groupValues?.get(1).orEmpty()
             ClubStaff(username = a.text().trim(), url = a.absUrl("href"), role = role)
         }
-        MalClub(id = id, name = name, url = url, image = image, members = members, category = category, access = access, created = created, description = description, staff = staff)
+        val pictureCount = Regex("Pictures:\\s*([\\d,]+)").find(statsText)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull() ?: 0
+        // "This is a public club. Anyone can join and invite others to join. …" up to the secretary footnote.
+        val typeNote = Regex("This is an? (?:public|private|secret) club\\.\\s*(.*?)\\s*(?:Club Secretary|Club President|\\z)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(statsText)?.groupValues?.get(1)?.trim().orEmpty().take(400)
+        val relations = ClubRelations(
+            anime = relationsAfter(doc, "Anime Relations", "anime"),
+            manga = relationsAfter(doc, "Manga Relations", "manga"),
+            characters = relationsAfter(doc, "Character Relations", "character"),
+        )
+        MalClub(
+            id = id, name = name, url = url, image = image, members = members, category = category, access = access, created = created,
+            description = description, staff = staff, pictureCount = pictureCount, typeNote = typeNote, relations = relations,
+        )
     }
 
     // Club Comments — what
     // comments already embedded on
     // hit the dedicated t=comments
+    // The comments page (t=comments) lists 20 a page and pages by offset (show=0, 20, 40, …) with a "Pages (N)"
+    // line on top. The club home page only embeds the latest handful, so every page — the first too — comes from
+    // here and the "Load more" offsets line up.
     suspend fun fetchCouch(id: Int, page: Int = 1): ClubPostsPage = withContext(Dispatchers.IO) {
-        val doc = if (page <= 1) fetchDoc("$MAL/clubs.php?cid=$id") else fetchDoc("$MAL/clubs.php?id=$id&action=view&t=comments&show=${(page - 1) * 10}")
+        val doc = fetchDoc("$MAL/clubs.php?id=$id&action=view&t=comments&show=${(page - 1).coerceAtLeast(0) * 20}")
         val items = parseCouch(doc)
-        ClubPostsPage(items, items.size >= 10)
+        val pages = Regex("Pages \\((\\d+)\\)").find(doc.text())?.groupValues?.get(1)?.toIntOrNull()
+        ClubPostsPage(items, if (pages != null) page < pages else items.size >= 20)
     }
 
     // Each comment lives in
@@ -155,8 +214,9 @@ class ClubsApi {
             // Body text is everything
             val bodyClone = body.clone()
             bodyClone.selectFirst("div")?.remove()
-            val text = normalizeWhitespace(bodyClone).trim()
-            ClubPost(username = username, avatar = avatar, body = text.take(600), postedLabel = postedLabel)
+            // Same HTML -> BBCode step the forums use, so italics, links, images and spoilers survive.
+            val text = MalForumScrapeApi().htmlToBb(bodyClone).trim()
+            ClubPost(username = username, avatar = avatar, body = text, postedLabel = postedLabel)
         }
     }
 
@@ -176,7 +236,7 @@ class ClubsApi {
     // a picSurround with their
     // climbing only as far
     // own username.
-    private fun parseMembers(doc: Document): List<ClubMember> {
+    private fun parseMembers(doc: Element): List<ClubMember> {
         val seen = LinkedHashMap<String, ClubMember>()
         doc.select("a[href~=(?i)^/profile/[^/?]+$], a[href~=(?i)^https?://myanimelist\\.net/profile/[^/?]+$]").forEach { a ->
             val username = a.text().trim()
@@ -186,5 +246,59 @@ class ClubsApi {
             seen[username] = ClubMember(username = username, url = a.absUrl("href"), image = imageUrl(container))
         }
         return seen.values.toList()
+    }
+    // Every picture of a club (clubs.php?action=view&t=pictures): one page, a td per thumbnail with the caption
+    // and "N comments" under it.
+    suspend fun fetchPictures(id: Int): List<ClubPicture> = withContext(Dispatchers.IO) {
+        val doc = fetchDoc("$MAL/clubs.php?action=view&t=pictures&id=$id")
+        doc.select("div.picSurround > a[href*=pid=]").mapNotNull { link ->
+            val pid = Regex("pid=(\\d+)").find(link.attr("href"))?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
+            val cell = link.parent()?.parent() ?: return@mapNotNull null
+            val caption = cell.selectFirst("div.w-break")?.text()?.trim().orEmpty()
+            val comments = Regex("(\\d+)").find(cell.selectFirst("div.spaceit")?.text().orEmpty())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            ClubPicture(id = pid, thumb = imageUrl(cell), caption = caption, comments = comments)
+        }.distinctBy { it.id }
+    }
+
+    // One picture (t=pic&pid=): the full image + caption in the first table#dialog, the "Picture Comments" below.
+    suspend fun fetchPicture(clubId: Int, pid: Int): ClubPictureDetail = withContext(Dispatchers.IO) {
+        val doc = fetchDoc("$MAL/clubs.php?action=view&t=pic&id=$clubId&pid=$pid")
+        val dialog = doc.selectFirst("table#dialog")
+        val image = dialog?.let { imageUrl(it) }.orEmpty()
+        val caption = dialog?.selectFirst("div.w-break")?.text()?.trim().orEmpty()
+        val comments = doc.select("td.w-break").mapNotNull { td ->
+            val header = td.selectFirst("div.dark_text") ?: return@mapNotNull null
+            val name = header.selectFirst("a[href*=/profile/]")?.text()?.trim().orEmpty()
+            if (name.isBlank()) return@mapNotNull null
+            val label = header.selectFirst("small")?.text()?.trim()?.removePrefix("|")?.trim().orEmpty()
+            val copy = td.clone()
+            copy.selectFirst("div.dark_text")?.remove()
+            ClubPost(username = name, avatar = imageUrl(td.parent() ?: td), body = MalForumScrapeApi().htmlToBb(copy).trim(), postedLabel = label)
+        }
+        ClubPictureDetail(image, caption, comments)
+    }
+
+    // The club's own forum (forum/?clubid=N): the same table#forumTopics MAL's other topic lists use, 50 a page
+    // with show=<offset> for the next.
+    suspend fun fetchForum(id: Int, offset: Int = 0): ForumTopicsPage = withContext(Dispatchers.IO) {
+        val doc = fetchDoc("$MAL/forum/?clubid=$id" + if (offset > 0) "&show=$offset" else "")
+        val items = doc.select("table#forumTopics tr[data-topic-id]").mapNotNull { row ->
+            val topicId = row.attr("data-topic-id").toIntOrNull() ?: return@mapNotNull null
+            val titleCell = row.selectFirst("td.forum_boardrow1") ?: return@mapNotNull null
+            val titleLink = titleCell.select("a[href*=topicid=]").firstOrNull { !it.attr("href").contains("show=") && !it.attr("href").contains("goto=") } ?: return@mapNotNull null
+            val title = titleLink.text().trim()
+            if (title.isBlank()) return@mapNotNull null
+            val cells = row.select("td")
+            val lastCell = cells.getOrNull(3)
+            ForumTopic(
+                id = topicId, title = title,
+                createdAt = titleCell.selectFirst("span.lightLink")?.text()?.trim().orEmpty(),
+                author = ForumUser(name = titleCell.selectFirst("span.forum_postusername a")?.text()?.trim().orEmpty()),
+                postCount = cells.getOrNull(2)?.text()?.let { Regex("\\d+").find(it.replace(",", ""))?.value?.toIntOrNull() } ?: 0,
+                lastPostAt = (lastCell?.childNodes()?.lastOrNull() as? TextNode)?.text()?.trim().orEmpty(),
+                lastPostAuthor = ForumUser(name = lastCell?.selectFirst("a[href*=/profile/]")?.text()?.trim().orEmpty()),
+            )
+        }
+        ForumTopicsPage(items, items.size >= 50)
     }
 }
